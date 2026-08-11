@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8" />
+<title>Portfolio Flipbook</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  :root { --edge-color: #222222; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--edge-color);
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  #flipbook-container {
+    width: 100vw; height: 100vh;
+    display: flex; align-items: center; justify-content: center;
+    position: relative;
+  }
+  #flipbook {
+    box-shadow: 0 20px 60px rgba(0,0,0,0.55);
+    position: relative;
+    transition: transform 0.7s ease;
+  }
+
+  .page { background: #ffffff; position: relative; overflow: hidden; }
+  .page img { display: block; }
+
+  /* Buchrücken-Schatten direkt auf jeder Seite \u2013 bewegt sich beim Bl\u00e4ttern mit */
+  .page::after {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0; bottom: 0;
+    pointer-events: none;
+    background: linear-gradient(
+      to right,
+      rgba(0,0,0,0.20) 0%,
+      rgba(0,0,0,0) 10%,
+      rgba(0,0,0,0) 90%,
+      rgba(0,0,0,0.20) 100%
+    );
+  }
+  /* Einzeln stehende Seiten (Cover, versteckte Schlussseite) bekommen keinen Schatten,
+     da nichts daneben liegt */
+  .page.no-gutter-shadow::after { background: none; }
+
+  .arrow-btn {
+    position: fixed; top: 50%; transform: translateY(-50%);
+    width: 48px; height: 48px; border-radius: 50%;
+    background: rgba(255,255,255,0.08);
+    border: 1px solid rgba(255,255,255,0.18);
+    color: #eeeeee;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer; font-size: 22px; z-index: 20;
+    transition: background 0.2s ease, opacity 0.2s ease;
+    user-select: none;
+  }
+  .arrow-btn:hover { background: rgba(255,255,255,0.2); }
+  .arrow-btn.disabled { opacity: 0.25; pointer-events: none; }
+  #arrow-prev { left: 20px; }
+  #arrow-next { right: 20px; }
+
+  #bottom-bar {
+    position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+    display: flex; align-items: center; gap: 14px;
+    background: rgba(0,0,0,0.45);
+    border: 1px solid rgba(255,255,255,0.12);
+    padding: 8px 16px; border-radius: 30px; z-index: 20;
+    backdrop-filter: blur(6px);
+  }
+  .bar-btn {
+    background: none; border: none; color: #eeeeee; cursor: pointer;
+    font-size: 18px; display: flex; align-items: center; justify-content: center;
+    width: 30px; height: 30px; border-radius: 50%;
+    transition: background 0.2s ease;
+  }
+  .bar-btn:hover { background: rgba(255,255,255,0.15); }
+  #page-counter { color: #ccc; font-size: 13px; min-width: 54px; text-align: center; user-select: none; }
+
+  #loading {
+    position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    color: #ffffff; font-size: 16px; z-index: 30; text-align: center;
+    background: rgba(0,0,0,0.5); padding: 24px 32px; border-radius: 12px;
+    min-width: 220px;
+  }
+  #loading .spinner {
+    width: 28px; height: 28px; margin: 0 auto 14px auto;
+    border: 3px solid rgba(255,255,255,0.25);
+    border-top-color: #ffffff;
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  #error-box {
+    position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    max-width: 80vw; background: #3a1414; color: #ffdada;
+    border: 1px solid #7a2b2b; padding: 20px 24px; border-radius: 10px;
+    font-size: 14px; line-height: 1.5; z-index: 40; display: none;
+  }
+</style>
+</head>
+<body>
+
+<div id="loading">
+  <div class="spinner"></div>
+  <div id="loading-text">Lade PDF …</div>
+</div>
+<div id="error-box"></div>
+
+<div id="flipbook-container">
+  <div id="flipbook"></div>
+</div>
+
+<div class="arrow-btn" id="arrow-prev">‹</div>
+<div class="arrow-btn" id="arrow-next">›</div>
+
+<div id="bottom-bar">
+  <button class="bar-btn" id="btn-cover" title="Zum Cover springen">⌂</button>
+  <span id="page-counter">– / –</span>
+  <button class="bar-btn" id="btn-fullscreen" title="Vollbild">⛶</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/page-flip@2.0.7/dist/js/page-flip.browser.js"></script>
+
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc =
+  "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+
+const PDF_FILE = "buch.pdf";
+const RENDER_SCALE = 1.6;
+
+let pageFlip;
+let audioCtx;
+let currentPageW = 0;
+let realPageCount = 0;
+let bouncing = false; // verhindert doppeltes Zurückspringen von der versteckten Schlussseite
+
+function showError(msg) {
+  const box = document.getElementById("error-box");
+  box.textContent = "Es ist ein Fehler aufgetreten: " + msg;
+  box.style.display = "block";
+  document.getElementById("loading").style.display = "none";
+  console.error(msg);
+}
+
+function setLoadingText(txt) {
+  const el = document.getElementById("loading-text");
+  if (el) el.textContent = txt;
+}
+
+function playFlipSound() {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+    const duration = 0.16;
+    const bufferSize = Math.floor(audioCtx.sampleRate * duration);
+    const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      const decay = Math.pow(1 - i / bufferSize, 2.2);
+      data[i] = (Math.random() * 2 - 1) * decay;
+    }
+    const noise = audioCtx.createBufferSource();
+    noise.buffer = buffer;
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = "bandpass";
+    filter.frequency.value = 2200;
+    filter.Q.value = 0.6;
+    const gain = audioCtx.createGain();
+    gain.gain.setValueAtTime(0.25, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration);
+    noise.connect(filter).connect(gain).connect(audioCtx.destination);
+    noise.start();
+    noise.stop(audioCtx.currentTime + duration);
+  } catch (e) {
+    console.warn("Sound nicht verfügbar:", e);
+  }
+}
+
+async function renderPdfToImages(url) {
+  if (typeof pdfjsLib === "undefined") {
+    throw new Error("PDF.js konnte nicht geladen werden (Bibliothek fehlt).");
+  }
+  const pdf = await pdfjsLib.getDocument(url).promise;
+  const images = [];
+  for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+    setLoadingText("Lade Seite " + pageNum + " von " + pdf.numPages + " …");
+    const page = await pdf.getPage(pageNum);
+    const viewport = page.getViewport({ scale: RENDER_SCALE });
+    const canvas = document.createElement("canvas");
+    canvas.width = viewport.width;
+    canvas.height = viewport.height;
+    const ctx = canvas.getContext("2d");
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    images.push(canvas.toDataURL("image/jpeg", 0.88));
+  }
+  return images;
+}
+
+function buildFlipbook(images) {
+  if (typeof St === "undefined") {
+    throw new Error("Page-Flip-Bibliothek konnte nicht geladen werden.");
+  }
+  const container = document.getElementById("flipbook");
+  realPageCount = images.length;
+
+  const firstImg = new Image();
+  firstImg.onload = () => {
+    const ratio = firstImg.width / firstImg.height;
+    const maxH = window.innerHeight * 0.88;
+    const maxW = window.innerWidth * 0.88;
+
+    let pageH = maxH;
+    let pageW = pageH * ratio;
+    if (pageW * 2 > maxW) {
+      pageW = maxW / 2;
+      pageH = pageW / ratio;
+    }
+    currentPageW = pageW;
+
+    images.forEach((src, i) => {
+      const pageDiv = document.createElement("div");
+      pageDiv.className = "page";
+      if (i === 0) pageDiv.classList.add("no-gutter-shadow"); // Cover: kein Schatten
+      const img = document.createElement("img");
+      img.src = src;
+      img.style.width = "100%";
+      img.style.height = "100%";
+      img.style.objectFit = "contain";
+      pageDiv.appendChild(img);
+      container.appendChild(pageDiv);
+    });
+
+    // Unsichtbare Schlussseite, damit die echte letzte Seite normal in einer
+    // Doppelseite landet. Wird per JS blockiert, sodass man sie nie zu sehen bekommt.
+    const blankPage = document.createElement("div");
+    blankPage.className = "page no-gutter-shadow";
+    container.appendChild(blankPage);
+
+    try {
+      pageFlip = new St.PageFlip(container, {
+        width: pageW,
+        height: pageH,
+        size: "fixed",
+        maxShadowOpacity: 0.6,
+        showCover: true,
+        usePortrait: false,
+        mobileScrollSupport: true,
+        useMouseEvents: true,
+        flippingTime: 700,
+      });
+
+      pageFlip.loadFromHTML(document.querySelectorAll(".page"));
+
+      updatePageCounter();
+      updateArrowState();
+      updateCentering();
+
+      // Zentrierung startet gleichzeitig mit der Klappanimation, nicht erst danach
+      pageFlip.on("changeState", (e) => {
+        if (e.data === "flipping") {
+          updateCentering();
+        }
+      });
+
+      pageFlip.on("flip", () => {
+        playFlipSound();
+        updatePageCounter();
+        updateArrowState();
+        updateCentering();
+
+        // Sicherheitsnetz: falls doch mal auf der versteckten Schlussseite gelandet
+        // wird (z.B. durch Ziehen an der Buchecke), sofort zurückspringen.
+        const total = pageFlip.getPageCount();
+        if (!bouncing && pageFlip.getCurrentPageIndex() === total - 1) {
+          bouncing = true;
+          pageFlip.flipPrev();
+          setTimeout(() => { bouncing = false; }, 750);
+        }
+      });
+
+      document.getElementById("loading").style.display = "none";
+    } catch (e) {
+      showError(e.message || String(e));
+    }
+  };
+  firstImg.onerror = () => showError("Bild konnte nicht geladen werden.");
+  firstImg.src = images[0];
+}
+
+function updatePageCounter() {
+  if (!pageFlip) return;
+  const current = Math.min(pageFlip.getCurrentPageIndex() + 1, realPageCount);
+  document.getElementById("page-counter").textContent = current + " / " + realPageCount;
+}
+
+function updateArrowState() {
+  if (!pageFlip) return;
+  const current = pageFlip.getCurrentPageIndex();
+  // "Weiter" stoppt schon bei der letzten echten Doppelseite,
+  // die versteckte Schlussseite ist darüber nicht erreichbar.
+  const lastRealSpreadStart = Math.max(realPageCount - 2, 0);
+  document.getElementById("arrow-prev").classList.toggle("disabled", current <= 0);
+  document.getElementById("arrow-next").classList.toggle("disabled", current >= lastRealSpreadStart);
+}
+
+/* Rückt nur das einzeln stehende Cover in die Bildschirmmitte */
+function updateCentering() {
+  if (!pageFlip) return;
+  const current = pageFlip.getCurrentPageIndex();
+  const total = pageFlip.getPageCount();
+  const el = document.getElementById("flipbook");
+  const half = currentPageW / 2;
+
+  if (current === 0) {
+    el.style.transform = "translateX(-" + half + "px)";
+  } else if (current === total - 1) {
+    el.style.transform = "translateX(" + half + "px)";
+  } else {
+    el.style.transform = "translateX(0px)";
+  }
+}
+
+document.getElementById("arrow-prev").addEventListener("click", () => pageFlip && pageFlip.flipPrev());
+document.getElementById("arrow-next").addEventListener("click", () => {
+  if (!pageFlip) return;
+  const current = pageFlip.getCurrentPageIndex();
+  const lastRealSpreadStart = Math.max(realPageCount - 2, 0);
+  if (current >= lastRealSpreadStart) return; // blockiert das Weiterblättern zur versteckten Seite
+  pageFlip.flipNext();
+});
+document.getElementById("btn-cover").addEventListener("click", () => pageFlip && pageFlip.flip(0));
+
+document.getElementById("btn-fullscreen").addEventListener("click", () => {
+  if (!document.fullscreenElement) {
+    document.documentElement.requestFullscreen?.();
+  } else {
+    document.exitFullscreen?.();
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (!pageFlip) return;
+  if (e.key === "ArrowLeft") pageFlip.flipPrev();
+  if (e.key === "ArrowRight") {
+    const current = pageFlip.getCurrentPageIndex();
+    const lastRealSpreadStart = Math.max(realPageCount - 2, 0);
+    if (current >= lastRealSpreadStart) return;
+    pageFlip.flipNext();
+  }
+});
+
+renderPdfToImages(PDF_FILE)
+  .then(buildFlipbook)
+  .catch((err) => showError(err.message || String(err)));
+</script>
+
+</body>
+</html>
